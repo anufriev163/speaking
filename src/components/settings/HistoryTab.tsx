@@ -24,10 +24,22 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({ history, onClear, uiLang
     );
   });
 
-  const handleCopy = (id: string, text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2000);
+  const handleCopy = async (id: string, text: string) => {
+    try {
+      let ok = false;
+      if (window.govoriAPI?.copyText) {
+        ok = await window.govoriAPI.copyText(text);
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+      if (ok) {
+        setCopiedId(id);
+        setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 2000);
+      }
+    } catch (err) {
+      console.error('Copy failed:', err);
+    }
   };
 
   const handleExport = async (format: 'md' | 'txt') => {
@@ -94,7 +106,8 @@ export const HistoryTab: React.FC<HistoryTabProps> = ({ history, onClear, uiLang
                   type="button"
                   onClick={() => handleCopy(item.id, item.processedText)}
                   aria-label="Copy"
-                  className="p-1 text-muted hover:text-graphite opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink"
+                  title={copiedId === item.id ? 'Скопировано' : 'Копировать'}
+                  className="p-1.5 text-muted/70 hover:text-graphite group-hover:text-graphite transition-colors rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-ink"
                 >
                   {copiedId === item.id ? <Check className="w-4 h-4 text-ink" /> : <Copy className="w-4 h-4" />}
                 </button>

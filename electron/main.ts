@@ -19,13 +19,14 @@ import { storage } from './services/storage';
 import { detectActiveContext } from './services/contextDetector';
 import { injectTextUnicode, simulateCopy, rememberForegroundWindow } from './services/win32';
 import { transcribeAudio } from './services/sttService';
-import { checkLocalWhisperAvailable, shutdownLocalWhisper } from './services/localWhisper';
+import { checkLocalWhisperAvailable, shutdownLocalWhisper, warmupLocalWhisper } from './services/localWhisper';
 import { cleanTextRules, refineTextWithLLM } from './services/llmProcessor';
 import { harness } from './harness';
 import { ActiveContext, AppSettings } from '../src/types';
 import { initAutoUpdater } from './services/updaterService';
 import { snapshotClipboard, restoreClipboard } from './services/clipboardSnapshot';
 import { logError } from './services/errorLog';
+import { preconnectHost } from './services/httpClient';
 
 import net from 'net';
 import os from 'os';
@@ -59,23 +60,43 @@ const PIPE_NAME = process.platform === 'win32'
   : path.join(os.tmpdir(), `govori-${sanitizedUser}.sock`);
 
 
+function resolveAppIconPath(forTray = false): string {
+  const filename = process.platform === 'win32'
+    ? 'assets/icon.ico'
+    : (forTray ? 'assets/icon-16.png' : 'assets/icon.png');
+  const candidates = [
+    path.join(process.resourcesPath, filename),
+    path.join(__dirname, '..', filename),
+    path.join(process.cwd(), filename)
+  ];
+  return candidates.find(p => fs.existsSync(p)) || '';
+}
+
+function bringSettingsToFront(tab?: string) {
+  if (!settingsWindow || settingsWindow.isDestroyed()) {
+    createSettingsWindow(tab);
+    return;
+  }
+  if (settingsWindow.isMinimized()) {
+    settingsWindow.restore();
+  }
+  settingsWindow.show();
+  settingsWindow.moveTop();
+  settingsWindow.setAlwaysOnTop(true);
+  settingsWindow.focus();
+  setTimeout(() => {
+    if (settingsWindow && !settingsWindow.isDestroyed()) {
+      settingsWindow.setAlwaysOnTop(false);
+    }
+  }, 200);
+  if (tab) {
+    settingsWindow.webContents.send('settings:navigate', tab);
+  }
+}
+
 function wakeUpApp() {
   console.log('[SingleInstance] Waking up app windows...');
-  if (!settingsWindow || settingsWindow.isDestroyed()) {
-    createSettingsWindow();
-  } else {
-    if (settingsWindow.isMinimized()) {
-      settingsWindow.restore();
-    }
-    settingsWindow.show();
-    settingsWindow.focus();
-    settingsWindow.setAlwaysOnTop(true);
-    setTimeout(() => {
-      if (settingsWindow && !settingsWindow.isDestroyed()) {
-        settingsWindow.setAlwaysOnTop(false);
-      }
-    }, 600);
-  }
+  bringSettingsToFront();
 
   if (!hudWindow || hudWindow.isDestroyed()) {
     createHudWindow();
@@ -99,24 +120,27 @@ app.on('before-quit', () => {
 });
 
 function notifyExistingInstanceAndExit() {
+  let exited = false;
+  const finish = () => {
+    if (exited) return;
+    exited = true;
+    try { app.quit(); } catch {}
+    process.exit(0);
+  };
+
   const client = net.connect(PIPE_NAME, () => {
     try {
-      client.write('wake\n');
-      client.end();
-    } catch {}
-    try { app.quit(); } catch {}
-    process.exit(0);
+      client.write('wake\n', () => {
+        client.end();
+        setTimeout(finish, 60);
+      });
+    } catch {
+      finish();
+    }
   });
 
-  client.on('error', () => {
-    try { app.quit(); } catch {}
-    process.exit(0);
-  });
-
-  setTimeout(() => {
-    try { app.quit(); } catch {}
-    process.exit(0);
-  }, 300);
+  client.on('error', finish);
+  setTimeout(finish, 400);
 }
 
 const gotTheLock = app.requestSingleInstanceLock();
@@ -287,20 +311,36 @@ function createHudWindow() {
     hudWindow.loadFile(path.join(__dirname, '../dist/index.html'), { hash: 'hud' });
   }
 
+  hudWindow.on('show', () => startForegroundTracker());
+  hudWindow.on('hide', () => stopForegroundTracker());
   hudWindow.on('closed', () => {
+    stopForegroundTracker();
     hudWindow = null;
   });
 }
 
-function createSettingsWindow() {
+let foregroundTrackerTimer: NodeJS.Timeout | null = null;
+
+function startForegroundTracker() {
+  if (foregroundTrackerTimer) return;
+  foregroundTrackerTimer = setInterval(() => {
+    rememberForegroundWindow();
+  }, 500);
+}
+
+function stopForegroundTracker() {
+  if (!foregroundTrackerTimer) return;
+  clearInterval(foregroundTrackerTimer);
+  foregroundTrackerTimer = null;
+}
+
+function createSettingsWindow(initialTab?: string) {
   if (settingsWindow && !settingsWindow.isDestroyed()) {
-    if (settingsWindow.isMinimized()) {
-      settingsWindow.restore();
-    }
-    settingsWindow.show();
-    settingsWindow.focus();
+    bringSettingsToFront(initialTab);
     return;
   }
+
+  const windowIconPath = resolveAppIconPath(false);
 
   settingsWindow = new BrowserWindow({
     width: 1000,
@@ -310,6 +350,7 @@ function createSettingsWindow() {
     frame: true,
     center: true,
     title: 'говори',
+    icon: windowIconPath || undefined,
     autoHideMenuBar: true,
     backgroundColor: '#ffffff',
     show: false, // shown on ready-to-show
@@ -353,8 +394,7 @@ function createSettingsWindow() {
 
   // Show only once the page has painted: no empty white frame, no always-on-top jump on launch
   settingsWindow.once('ready-to-show', () => {
-    settingsWindow?.show();
-    settingsWindow?.focus();
+    bringSettingsToFront(initialTab);
   });
 
   settingsWindow.on('close', (e) => {
@@ -371,22 +411,7 @@ function createSettingsWindow() {
 
 function createTray() {
   try {
-    let iconPath = '';
-    if (process.platform === 'win32') {
-      const candidates = [
-        path.join(process.resourcesPath, 'assets/icon.ico'),
-        path.join(__dirname, '../assets/icon.ico'),
-        path.join(process.cwd(), 'assets/icon.ico')
-      ];
-      iconPath = candidates.find(p => fs.existsSync(p)) || '';
-    } else {
-      const candidates = [
-        path.join(process.resourcesPath, 'assets/icon-16.png'),
-        path.join(__dirname, '../assets/icon-16.png'),
-        path.join(process.cwd(), 'assets/icon-16.png')
-      ];
-      iconPath = candidates.find(p => fs.existsSync(p)) || '';
-    }
+    const iconPath = resolveAppIconPath(true);
 
     const icon = iconPath && fs.existsSync(iconPath)
       ? nativeImage.createFromPath(iconPath)
@@ -400,8 +425,8 @@ function createTray() {
     tray = new Tray(icon);
     updateTrayMenu();
     // Windows tray convention: a single left click opens the app (right click shows the menu)
-    tray.on('click', () => createSettingsWindow());
-    tray.on('double-click', () => createSettingsWindow());
+    tray.on('click', () => bringSettingsToFront());
+    tray.on('double-click', () => bringSettingsToFront());
   } catch (err) {
     console.warn('[Tray] Could not initialize tray icon:', err);
   }
@@ -421,6 +446,7 @@ function getTrayLabels() {
   if (isRu) {
     return {
       settings: 'Настройки и профили',
+      history: 'История диктовок',
       showWidget: 'Показать виджет',
       exit: 'Выход',
       tooltip: 'говори — голосовой ввод'
@@ -429,6 +455,7 @@ function getTrayLabels() {
 
   return {
     settings: 'Settings & Profiles',
+    history: 'Dictation History',
     showWidget: 'Show Widget',
     exit: 'Exit',
     tooltip: 'govori — AI Voice Assistant'
@@ -443,7 +470,11 @@ function updateTrayMenu() {
   const contextMenu = Menu.buildFromTemplate([
     {
       label: labels.settings,
-      click: () => createSettingsWindow()
+      click: () => bringSettingsToFront()
+    },
+    {
+      label: labels.history,
+      click: () => bringSettingsToFront('history')
     },
     {
       label: labels.showWidget,
@@ -521,6 +552,66 @@ function setEscapeCancel(enabled: boolean) {
   if (!ok) console.warn('[Hotkeys] Escape is busy, cancel-by-Esc unavailable');
 }
 
+function triggerHudRecording(withSelectionCapture: boolean, keyLabel: string) {
+  const now = Date.now();
+  // Debounce toggle clicks (300ms) to prevent accidental double-firing
+  if (now - lastHotkeyTimestamp < 300) {
+    return;
+  }
+  lastHotkeyTimestamp = now;
+
+  rememberForegroundWindow();
+  const currentSettings = storage.getSettings();
+  lastActiveContext = detectActiveContext();
+
+  if (!hudWindow || hudWindow.isDestroyed()) {
+    createHudWindow();
+  }
+
+  if (hudWindow && !hudWindow.isDestroyed()) {
+    let posX = currentSettings.hudPosition?.x;
+    let posY = currentSettings.hudPosition?.y;
+
+    if (posX === undefined || posY === undefined || (posX === 1452 && posY === 952)) {
+      const primaryDisplay = screen.getPrimaryDisplay();
+      const { bounds } = primaryDisplay;
+      posX = Math.round(bounds.x + (bounds.width - 520) / 2);
+      posY = Math.round(bounds.y + bounds.height - 140 - 16);
+    }
+
+    hudWindow.setPosition(posX, posY);
+    hudWindow.showInactive();
+    hudWindow.setAlwaysOnTop(true, 'screen-saver');
+    hudWindow.moveTop();
+
+    hudWindow.webContents.send('context:changed', lastActiveContext);
+
+    const isStarting = !isRecordingActive;
+
+    if (isStarting) {
+      if (withSelectionCapture && currentSettings.provider !== 'local') {
+        // Explicit AI Rewrite shortcut (Ctrl+Shift+~): capture selected text
+        captureActiveSelection(lastActiveContext).then((selected) => {
+          currentSelectionText = selected;
+          if (hudWindow && !hudWindow.isDestroyed()) {
+            hudWindow.webContents.send('context:selection', {
+              hasSelection: Boolean(selected && selected.length > 0),
+              snippet: selected ? selected.slice(0, 35) : ''
+            });
+          }
+        });
+      } else {
+        // Fast dictation (Ctrl+~): never touch clipboard or simulate Ctrl+C
+        currentSelectionText = '';
+        hudWindow.webContents.send('context:selection', { hasSelection: false, snippet: '' });
+      }
+    }
+
+    console.log(`[Hotkeys] Toggle Triggered (${withSelectionCapture ? 'rewrite' : 'dictate'}): ${keyLabel}`);
+    hudWindow.webContents.send('hotkey:trigger', 'toggle');
+  }
+}
+
 function registerHotkeys() {
   globalShortcut.unregisterAll();
 
@@ -529,65 +620,14 @@ function registerHotkeys() {
   const primaryKeys = isMac
     ? ['CommandOrControl+`', 'CommandOrControl+~', 'Option+Space']
     : ['Control+`', 'Control+~'];
+  const rewriteKeys = isMac
+    ? ['CommandOrControl+Shift+`', 'CommandOrControl+Shift+~']
+    : ['Control+Shift+`', 'Control+Shift+~'];
   let registered = false;
 
   for (const key of primaryKeys) {
     try {
-      const success = globalShortcut.register(key, () => {
-        const now = Date.now();
-        // Debounce toggle clicks (350ms) to prevent accidental double-firing
-        if (now - lastHotkeyTimestamp < 350) {
-          return;
-        }
-        lastHotkeyTimestamp = now;
-
-        rememberForegroundWindow();
-        const currentSettings = storage.getSettings();
-        lastActiveContext = detectActiveContext();
-
-        if (!hudWindow || hudWindow.isDestroyed()) {
-          createHudWindow();
-        }
-
-        if (hudWindow && !hudWindow.isDestroyed()) {
-          let posX = currentSettings.hudPosition?.x;
-          let posY = currentSettings.hudPosition?.y;
-
-          if (posX === undefined || posY === undefined || (posX === 1452 && posY === 952)) {
-            const primaryDisplay = screen.getPrimaryDisplay();
-            const { bounds } = primaryDisplay;
-            posX = Math.round(bounds.x + (bounds.width - 520) / 2);
-            posY = Math.round(bounds.y + bounds.height - 140 - 16);
-          }
-
-          hudWindow.setPosition(posX, posY);
-          hudWindow.showInactive();
-          hudWindow.setAlwaysOnTop(true, 'screen-saver');
-          hudWindow.moveTop();
-
-          hudWindow.webContents.send('context:changed', lastActiveContext);
-
-          const isStarting = !isRecordingActive;
-          isRecordingActive = !isRecordingActive;
-
-          // AI Rewrite needs a cloud LLM — in offline mode don't even touch the selection
-          if (isStarting && currentSettings.provider !== 'local') {
-            // Detect active selection in foreground window for AI Rewrite ONLY on start
-            captureActiveSelection(lastActiveContext).then((selected) => {
-              currentSelectionText = selected;
-              if (hudWindow && !hudWindow.isDestroyed()) {
-                hudWindow.webContents.send('context:selection', {
-                  hasSelection: Boolean(selected && selected.length > 0),
-                  snippet: selected ? selected.slice(0, 35) : ''
-                });
-              }
-            });
-          }
-
-          console.log(`[Hotkeys] Toggle Triggered: ${key}`);
-          hudWindow.webContents.send('hotkey:trigger', 'toggle');
-        }
-      });
+      const success = globalShortcut.register(key, () => triggerHudRecording(false, key));
 
       if (success) {
         console.log(`[Hotkeys] Successfully registered: ${key}`);
@@ -598,6 +638,17 @@ function registerHotkeys() {
       }
     } catch (err) {
       console.error(`[Hotkeys] Error registering ${key}:`, err);
+    }
+  }
+
+  for (const key of rewriteKeys) {
+    try {
+      if (globalShortcut.register(key, () => triggerHudRecording(true, key))) {
+        console.log(`[Hotkeys] Successfully registered AI Rewrite shortcut: ${key}`);
+        break;
+      }
+    } catch (err) {
+      console.warn(`[Hotkeys] Could not register rewrite shortcut ${key}:`, err);
     }
   }
 
@@ -742,6 +793,16 @@ function setupIpcHandlers() {
     return { success: true, filePath: saveRes.filePath };
   });
 
+  ipcMain.handle('clipboard:write-text', async (_event, text: string) => {
+    try {
+      await clipboard.writeText(String(text ?? ''));
+      return true;
+    } catch (err) {
+      console.error('[Clipboard] writeText failed:', err);
+      return false;
+    }
+  });
+
   ipcMain.handle('win32:get-context', () => detectActiveContext());
 
   ipcMain.handle('win32:inject-text', (_event, text) => {
@@ -780,7 +841,7 @@ function setupIpcHandlers() {
     return harness.observability.getMetricsSummary();
   });
 
-  ipcMain.on('window:open-settings', () => createSettingsWindow());
+  ipcMain.on('window:open-settings', () => bringSettingsToFront());
   ipcMain.on('window:close-settings', () => settingsWindow?.close());
   ipcMain.on('window:minimize-settings', () => settingsWindow?.minimize());
   let hudPosDebounceTimer: NodeJS.Timeout | null = null;
@@ -809,7 +870,17 @@ function setupIpcHandlers() {
   ipcMain.on('hud:set-interactive', (_event, interactive: boolean) => {
     setHudClickThrough(!interactive);
   });
-  ipcMain.on('hud:recording-started', () => setEscapeCancel(true));
+  ipcMain.on('hud:recording-started', () => {
+    isRecordingActive = true;
+    setEscapeCancel(true);
+    // Warm up TLS keep-alive socket while user speaks so STT upload skips handshake
+    const provider = storage.getSettings().provider || 'groq';
+    if (provider === 'groq') {
+      preconnectHost('https://api.groq.com');
+    } else if (provider === 'openai') {
+      preconnectHost('https://api.openai.com');
+    }
+  });
   ipcMain.on('hud:recording-stopped', () => {
     setEscapeCancel(false);
     isRecordingActive = false;
@@ -819,14 +890,14 @@ function setupIpcHandlers() {
 if (gotTheLock) {
   app.whenReady().then(() => {
     session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
-      // Only allow media (microphone) capture for speech dictation
-      if (permission === 'media') {
+      // Allow media (microphone) capture and sanitized clipboard writes
+      if (permission === 'media' || permission === 'clipboard-sanitized-write') {
         return callback(true);
       }
       callback(false);
     });
     session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
-      return permission === 'media';
+      return permission === 'media' || permission === 'clipboard-sanitized-write';
     });
 
     if (process.platform === 'darwin') {
@@ -866,10 +937,12 @@ if (gotTheLock) {
       applyAutoStart(true);
     }
 
-    // Continuously track foreground external window so clicking HUD buttons knows where to insert text
-    setInterval(() => {
-      rememberForegroundWindow();
-    }, 400);
+    // Pre-warm local Whisper in background when offline provider is selected so first dictation is fast
+    if (settings.provider === 'local') {
+      setTimeout(() => warmupLocalWhisper(), 1500);
+    }
+
+    // Foreground window is tracked on hotkey press and only while HUD is visible (0% idle CPU)
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {

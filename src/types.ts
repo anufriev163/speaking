@@ -80,6 +80,8 @@ export interface GovoriAPI {
   notifyRecordingStopped: () => void;
   notifyRecordingStarted: () => void;
   setHudInteractive: (interactive: boolean) => void;
+  copyText: (text: string) => Promise<boolean>;
+  onNavigateTab: (callback: (tab: string) => void) => () => void;
   getActiveContext: () => Promise<ActiveContext>;
   injectText: (text: string) => Promise<boolean>;
   transcribeAudio: (audioData: ArrayBuffer, mimeType?: string) => Promise<any>;

@@ -42,6 +42,15 @@ export function rememberForegroundWindow(): void {
   }
 }
 
+export function isTargetWindowFocused(): boolean {
+  if (process.platform === 'win32' && GetForegroundWindow && lastTargetHwnd) {
+    try {
+      return GetForegroundWindow() === lastTargetHwnd;
+    } catch {}
+  }
+  return false;
+}
+
 export function restoreForegroundWindow(): boolean {
   if (process.platform === 'win32' && SetForegroundWindow && lastTargetHwnd) {
     try {
@@ -266,7 +275,7 @@ function sendInputUnicode(text: string): boolean {
     }
 
     const sent = SendInput(inputs.length, inputs, cbSize);
-    return sent > 0;
+    return sent === inputs.length;
   } catch (err) {
     console.warn('[Platform] SendInput failed:', err);
     return false;
@@ -283,6 +292,7 @@ async function injectClipboardWindows(text: string): Promise<boolean> {
 
     // Must be committed before Ctrl+V is sent
     await clipboard.writeText(text);
+    await new Promise((r) => setTimeout(r, 15));
 
     let sent = false;
     if (SendInput && koffi) {
@@ -333,6 +343,7 @@ async function injectTextMac(text: string): Promise<boolean> {
 
     // Must be committed before Ctrl+V is sent
     await clipboard.writeText(text);
+    await new Promise((r) => setTimeout(r, 15));
 
     execSync(`osascript -e 'tell application "System Events" to keystroke "v" using command down'`, {
       timeout: 1000,
@@ -357,6 +368,7 @@ async function injectTextLinux(text: string): Promise<boolean> {
 
     // Must be committed before Ctrl+V is sent
     await clipboard.writeText(text);
+    await new Promise((r) => setTimeout(r, 15));
 
     execSync(`xdotool key --clearmodifiers ctrl+v`, {
       timeout: 1000,
@@ -387,9 +399,11 @@ export async function injectText(text: string): Promise<boolean> {
     return await injectTextLinux(text);
   }
 
-  // On Windows: Restore focus to original active window in case HUD or click stole focus
-  restoreForegroundWindow();
-  await new Promise((r) => setTimeout(r, 60));
+  // On Windows: Restore focus only if target window actually lost focus (saves 60ms in 99% of hotkey dictations)
+  if (!isTargetWindowFocused()) {
+    restoreForegroundWindow();
+    await new Promise((r) => setTimeout(r, 35));
+  }
 
   // If text contains newlines or is long, prefer clipboard injection.
   // In chat apps (Telegram, Slack, Discord), raw Enter keystrokes send the message rather than creating a newline.

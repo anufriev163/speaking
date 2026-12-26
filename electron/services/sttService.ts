@@ -4,7 +4,7 @@ import { postBuffer } from './httpClient';
 import { CloudProvider, isProviderDown, markProviderDown, markProviderUp } from './providerHealth';
 
 // Long dictations mean multi-MB uploads; on timeout we fall back to local Whisper
-const STT_HTTP_TIMEOUT_MS = 30000;
+const STT_HTTP_TIMEOUT_MS = 20000;
 
 
 function buildMultipart(
@@ -111,20 +111,15 @@ export async function transcribeAudio(audioBuffer: Buffer, mimeType = 'audio/wav
 
   const fields: Record<string, string | undefined> = {
     model,
-    response_format: 'json',
+    response_format: 'verbose_json',
     temperature: '0.0'
   };
   if (speechLang !== 'auto') {
     fields.language = speechLang;
   }
-
-  // Context prompt prevents hallucination
-  const dictionary = storage.getDictionary();
-  if (dictionary.length > 0) {
-    const terms = dictionary.slice(0, 10).map(d => d.word).join(', ');
-    const promptPrefix = speechLang === 'en' ? 'English speech:' : speechLang === 'auto' ? 'Speech terms:' : 'Русская речь:';
-    fields.prompt = `${promptPrefix} ${terms}`;
-  }
+  // NOTE: Do NOT inject English tech dictionary words into Whisper's `prompt`:
+  // whisper-large-v3-turbo hallucinates prompt words (e.g. "Docker, FastAPI") on pauses/silence.
+  // Exact dictionary casing is already applied post-transcription in cleanTextRules().
 
   const { contentType, body } = buildMultipart(fields, {
     name: 'file',
@@ -132,6 +127,9 @@ export async function transcribeAudio(audioBuffer: Buffer, mimeType = 'audio/wav
     contentType: mimeType,
     buffer: audioBuffer
   });
+
+  // Adaptive timeout: short clips fail over to local Whisper in 8s instead of waiting 20s
+  const adaptiveTimeoutMs = Math.min(STT_HTTP_TIMEOUT_MS, Math.max(8000, Math.round(audioBuffer.length / 8)));
 
   try {
     let res;
@@ -144,7 +142,7 @@ export async function transcribeAudio(audioBuffer: Buffer, mimeType = 'audio/wav
           'Content-Length': String(body.length)
         },
         body,
-        STT_HTTP_TIMEOUT_MS
+        adaptiveTimeoutMs
       );
       markProviderUp(cloud);
     } catch (netErr) {
@@ -170,7 +168,26 @@ export async function transcribeAudio(audioBuffer: Buffer, mimeType = 'audio/wav
 
     const data: any = await res.json();
     const latencyMs = Date.now() - startTime;
-    let text = (data.text || '').trim();
+    let text = '';
+
+    // With verbose_json, filter out hallucinated silence/loop segments at the source
+    if (Array.isArray(data.segments) && data.segments.length > 0) {
+      const kept = data.segments
+        .filter((seg: any) => {
+          const noSpeech = typeof seg.no_speech_prob === 'number' ? seg.no_speech_prob : 0;
+          const avgLogProb = typeof seg.avg_logprob === 'number' ? seg.avg_logprob : 0;
+          const compRatio = typeof seg.compression_ratio === 'number' ? seg.compression_ratio : 1;
+          if (noSpeech > 0.78) return false;
+          if (avgLogProb < -1.3) return false;
+          if (compRatio > 2.4 && avgLogProb < -0.7) return false;
+          return true;
+        })
+        .map((seg: any) => String(seg.text || '').trim())
+        .filter(Boolean);
+      text = kept.join(' ').trim();
+    } else {
+      text = (data.text || '').trim();
+    }
 
     // Filter out Whisper silence hallucinations
     if (/^[.,!?:;'"\-_D]+$/.test(text) || text === 'S.T.A.R.' || text === 'Продолжение следует...') {

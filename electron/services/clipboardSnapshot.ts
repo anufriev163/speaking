@@ -20,7 +20,7 @@ export interface ClipboardSnapshot {
 }
 
 const legacyClipboard: LegacyClipboard | null =
-  typeof (clipboard as any).readHTML === 'function' ? (clipboard as unknown as LegacyClipboard) : null;
+  typeof (clipboard as any)?.readHTML === 'function' ? (clipboard as unknown as LegacyClipboard) : null;
 
 export async function snapshotClipboard(): Promise<ClipboardSnapshot> {
   if (legacyClipboard) {

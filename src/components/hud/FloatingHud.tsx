@@ -38,6 +38,8 @@ export const FloatingHud: React.FC = () => {
 
   const isRecordingRef = useRef<boolean>(false);
   const isTransitioningRef = useRef<boolean>(false);
+  const pendingStopRef = useRef<boolean>(false);
+  const selectedMicIdRef = useRef<string>('default');
   const recordStartTimeRef = useRef<number>(0);
 
   const handleToggleRecordingRef = useRef<() => void>(() => {});
@@ -86,12 +88,13 @@ export const FloatingHud: React.FC = () => {
     cancelDismiss();
     setIsVisible(true);
     isTransitioningRef.current = true;
+    pendingStopRef.current = false;
     recordStartTimeRef.current = Date.now();
 
     try {
       setHudState('recording');
       soundEffects.playStart();
-      await startRecording();
+      await startRecording(selectedMicIdRef.current);
       isRecordingRef.current = true;
       // HUD is shown inactive (never focused), so Esc must be a global shortcut while recording
       window.govoriAPI?.notifyRecordingStarted?.();
@@ -104,15 +107,24 @@ export const FloatingHud: React.FC = () => {
       scheduleDismiss(2500);
     } finally {
       isTransitioningRef.current = false;
+      if (pendingStopRef.current && isRecordingRef.current) {
+        pendingStopRef.current = false;
+        stopRecordingAction();
+      }
     }
   };
 
   const stopRecordingAction = async () => {
+    if (isTransitioningRef.current) {
+      // User hit stop while getUserMedia is still initializing — queue stop instead of dropping it
+      pendingStopRef.current = true;
+      return;
+    }
+
     if (!isRecordingRef.current && hudState !== 'recording') {
       return;
     }
 
-    if (isTransitioningRef.current) return;
     isTransitioningRef.current = true;
 
     setHudState('processing');
@@ -122,7 +134,7 @@ export const FloatingHud: React.FC = () => {
       isRecordingRef.current = false;
       const audioBlob = await stopRecording();
 
-      if (!audioBlob || audioBlob.size < 800) {
+      if (!audioBlob || audioBlob.size < 150) {
         setHudState('idle');
         scheduleDismiss(600);
         window.govoriAPI?.notifyRecordingStopped?.();
@@ -135,6 +147,10 @@ export const FloatingHud: React.FC = () => {
         const result = await window.govoriAPI.transcribeAudio(arrayBuffer, audioBlob.type);
 
         if (result.success && result.text) {
+          // If Win32 injection failed (e.g. elevated window), copy to clipboard so dictation is never lost
+          if (result.injected === false && !result.macroSaved && !result.macroCreated) {
+            window.govoriAPI.copyText?.(result.text).catch(() => {});
+          }
           soundEffects.playSuccess();
           setHudState('success');
           setTextSnippet(result.text);
@@ -255,6 +271,7 @@ export const FloatingHud: React.FC = () => {
       if (s) {
         if (s.language) setCurrentLanguage(s.language);
         if (s.uiLanguage) setUiLanguage(s.uiLanguage);
+        if (s.selectedMicId) selectedMicIdRef.current = s.selectedMicId;
       }
     });
 
@@ -262,6 +279,7 @@ export const FloatingHud: React.FC = () => {
       if (s) {
         if (s.language) setCurrentLanguage(s.language);
         if (s.uiLanguage) setUiLanguage(s.uiLanguage);
+        if (s.selectedMicId) selectedMicIdRef.current = s.selectedMicId;
       }
     });
 

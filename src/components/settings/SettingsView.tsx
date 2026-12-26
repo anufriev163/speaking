@@ -45,9 +45,16 @@ export const SettingsView: React.FC = () => {
       if (h) setHistory(h);
     });
 
+    const unsubNav = window.govoriAPI.onNavigateTab?.((tab: string) => {
+      if (tab === 'general' || tab === 'providers' || tab === 'snippets' || tab === 'history') {
+        setActiveTab(tab);
+      }
+    });
+
     return () => {
       unsubSnippets?.();
       unsubHistory?.();
+      unsubNav?.();
     };
   }, []);
 

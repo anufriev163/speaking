@@ -35,6 +35,14 @@ const api = {
   notifyRecordingStarted: (): void => ipcRenderer.send('hud:recording-started'),
   setHudInteractive: (interactive: boolean): void => ipcRenderer.send('hud:set-interactive', interactive),
 
+  // Clipboard & Navigation
+  copyText: (text: string): Promise<boolean> => ipcRenderer.invoke('clipboard:write-text', text),
+  onNavigateTab: (callback: (tab: string) => void) => {
+    const handler = (_event: any, tab: string) => callback(tab);
+    ipcRenderer.on('settings:navigate', handler);
+    return () => ipcRenderer.removeListener('settings:navigate', handler);
+  },
+
   // Context & Win32
   getActiveContext: (): Promise<ActiveContext> => ipcRenderer.invoke('win32:get-context'),
   injectText: (text: string): Promise<boolean> => ipcRenderer.invoke('win32:inject-text', text),

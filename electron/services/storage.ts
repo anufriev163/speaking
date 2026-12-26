@@ -201,22 +201,27 @@ class StorageService {
     return { history: this.data.history };
   }
 
+  private saveQueue: Promise<void> = Promise.resolve();
+
+  private buildSavePayload(): string {
+    const clonedSettings = { ...this.data.settings };
+    if (clonedSettings.groqApiKey) clonedSettings.groqApiKey = encryptSecret(clonedSettings.groqApiKey);
+    if (clonedSettings.openaiApiKey) clonedSettings.openaiApiKey = encryptSecret(clonedSettings.openaiApiKey);
+
+    const { history: _history, ...rest } = this.data;
+    const toSave = {
+      ...rest,
+      settings: clonedSettings,
+      ...this.serializeHistory()
+    };
+    return JSON.stringify(toSave, null, 2);
+  }
+
   private save(): void {
     try {
-      // Clone settings and encrypt sensitive keys before disk write
-      const clonedSettings = { ...this.data.settings };
-      if (clonedSettings.groqApiKey) clonedSettings.groqApiKey = encryptSecret(clonedSettings.groqApiKey);
-      if (clonedSettings.openaiApiKey) clonedSettings.openaiApiKey = encryptSecret(clonedSettings.openaiApiKey);
-
-      const { history: _history, ...rest } = this.data;
-      const toSave = {
-        ...rest,
-        settings: clonedSettings,
-        ...this.serializeHistory()
-      };
-
+      const payload = this.buildSavePayload();
       const tempPath = `${this.filePath}.tmp`;
-      fs.writeFileSync(tempPath, JSON.stringify(toSave, null, 2), 'utf-8');
+      fs.writeFileSync(tempPath, payload, 'utf-8');
       try {
         fs.renameSync(tempPath, this.filePath);
       } catch {
@@ -226,6 +231,26 @@ class StorageService {
     } catch (err) {
       console.error('[Storage] Error saving data:', err);
     }
+  }
+
+  private saveAsync(): void {
+    setImmediate(() => {
+      this.saveQueue = this.saveQueue
+        .then(async () => {
+          const payload = this.buildSavePayload();
+          const tempPath = `${this.filePath}.tmp`;
+          await fs.promises.writeFile(tempPath, payload, 'utf-8');
+          try {
+            await fs.promises.rename(tempPath, this.filePath);
+          } catch {
+            await fs.promises.copyFile(tempPath, this.filePath);
+            await fs.promises.unlink(tempPath).catch(() => {});
+          }
+        })
+        .catch((err) => {
+          console.error('[Storage] Error saving data async:', err);
+        });
+    });
   }
 
   getSettings(): AppSettings {
@@ -281,7 +306,7 @@ class StorageService {
     if (this.data.history.length > 200) {
       this.data.history = this.data.history.slice(0, 200);
     }
-    this.save();
+    this.saveAsync();
   }
 
   clearHistory(): void {

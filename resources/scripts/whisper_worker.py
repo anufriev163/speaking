@@ -14,7 +14,23 @@ def get_model():
     global model
     if model is None:
         from faster_whisper import WhisperModel
-        model = WhisperModel('small', device='cpu', compute_type='int8')
+        threads = min(os.cpu_count() or 4, 8)
+        use_cuda = False
+        try:
+            import ctranslate2
+            use_cuda = ctranslate2.get_cuda_device_count() > 0
+        except Exception:
+            use_cuda = False
+
+        if use_cuda:
+            try:
+                log("CUDA GPU detected, loading Whisper small (float16)")
+                model = WhisperModel('small', device='cuda', compute_type='float16')
+                return model
+            except Exception as gpu_err:
+                log(f"CUDA init failed ({gpu_err}), falling back to CPU int8")
+
+        model = WhisperModel('small', device='cpu', compute_type='int8', cpu_threads=threads)
     return model
 
 def log(msg):
@@ -65,10 +81,12 @@ while True:
             segments, info = m.transcribe(
                 audio_path,
                 language=chosen_lang,
-                beam_size=2,
+                beam_size=1,
                 temperature=0.0,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.65,
                 vad_filter=True,
-                vad_parameters=dict(min_silence_duration_ms=500)
+                vad_parameters=dict(min_silence_duration_ms=400)
             )
 
             text_parts = [seg.text.strip() for seg in segments if seg.text.strip()]

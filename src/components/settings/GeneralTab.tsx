@@ -11,6 +11,26 @@ interface GeneralTabProps {
 
 export const GeneralTab: React.FC<GeneralTabProps> = ({ settings, onChange }) => {
   const t = getTranslations(settings.uiLanguage);
+  const [mics, setMics] = useState<{ deviceId: string; label: string }[]>([]);
+
+  useEffect(() => {
+    const loadMics = async () => {
+      try {
+        if (!navigator.mediaDevices?.enumerateDevices) return;
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const inputs = devices
+          .filter((d) => d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications')
+          .map((d, idx) => ({
+            deviceId: d.deviceId,
+            label: d.label || `Микрофон ${idx + 1}`
+          }));
+        setMics(inputs);
+      } catch {}
+    };
+    loadMics();
+    navigator.mediaDevices?.addEventListener?.('devicechange', loadMics);
+    return () => navigator.mediaDevices?.removeEventListener?.('devicechange', loadMics);
+  }, []);
 
   const [updateState, setUpdateState] = useState<{
     status: 'idle' | 'checking' | 'available' | 'not-available' | 'downloading' | 'downloaded' | 'error';
@@ -97,9 +117,27 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({ settings, onChange }) =>
           />
         </Row>
 
-        {/* The hotkey is fixed (Ctrl+~); show it as text rather than a fake editable field */}
+        {/* The hotkey is fixed (Ctrl+~ for dictation, Ctrl+Shift+~ for AI Rewrite) */}
         <Row label={t.hotkeyTitle} hint={t.hotkeyDesc}>
-          <kbd className="font-sans text-[14px] text-graphite">Ctrl + ~</kbd>
+          <div className="flex flex-col items-end gap-0.5 text-[14px] text-graphite">
+            <kbd className="font-sans">Ctrl + ~</kbd>
+            <span className="text-[12px] text-muted">AI-правка: Ctrl + Shift + ~</span>
+          </div>
+        </Row>
+
+        <Row label="Микрофон" hint="Устройство записи голоса (по умолчанию — системный)">
+          <select
+            value={settings.selectedMicId || 'default'}
+            onChange={(e) => onChange({ selectedMicId: e.target.value })}
+            className="max-w-[240px] truncate bg-transparent border-0 border-b border-rule py-1 pr-1 text-[14px] text-graphite focus:outline-none focus:border-ink cursor-pointer"
+          >
+            <option value="default">По умолчанию (система)</option>
+            {mics.map((m) => (
+              <option key={m.deviceId} value={m.deviceId}>
+                {m.label}
+              </option>
+            ))}
+          </select>
         </Row>
 
         <Row label={t.aiCorrectionTitle} hint={t.aiCorrectionDesc}>
